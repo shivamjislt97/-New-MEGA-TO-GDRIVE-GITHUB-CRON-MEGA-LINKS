@@ -1,0 +1,281 @@
+name: MEGA to Google Drive Transfer
+
+on:
+  workflow_dispatch:
+    inputs:
+      reset:
+        description: 'Reset progress - purani state archive karke fresh start (data delete NAHI hota)'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '*/15 * * * *'
+
+concurrency:
+  group: mega-transfer-single
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  transfer:
+    if: ${{ !inputs.reset }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Check all transfers complete
+        id: guard
+        run: |
+          ALL_DONE=$(python - <<'PYEOF'
+          import json, os
+          def is_done():
+              # Once the transfer finishes, auto_trigger writes a done marker
+              # so we never restart/duplicate work even if state files vanish.
+              if os.path.exists('.transfer-done'):
+                  return True
+              try:
+                  d = json.load(open('completed_links.json'))
+              except Exception:
+                  return False
+              if not d.get('folders'):
+                  return False
+              for f in d.get('folders', {}).values():
+                  if f.get('status') != 'completed' or f.get('done', 0) < f.get('total', 0):
+                      return False
+              ov = d.get('oversized', [])
+              if isinstance(ov, dict):
+                  if ov.get('status') != 'completed':
+                      return False
+              elif ov:
+                  return False
+              try:
+                  ch = json.load(open('chunks_history.json'))
+              except Exception:
+                  return True
+              for v in ch.get('videos', []):
+                  if v.get('status') not in ('gdrive_uploaded', 'done'):
+                      return False
+              return True
+          print('true' if is_done() else 'false')
+          PYEOF
+          )
+          echo "all_done=$ALL_DONE" >> "$GITHUB_OUTPUT"
+          echo "All transfers complete: $ALL_DONE"
+          TRIGGER_ON=$(python -c "import json; print('true' if int(json.load(open('trigger_status.json')).get('trigger', 1)) == 1 else 'false')" 2>/dev/null || echo "true")
+          echo "trigger_on=$TRIGGER_ON" >> "$GITHUB_OUTPUT"
+          echo "Trigger ON: $TRIGGER_ON (trigger_status.json)"
+
+      - name: Auto-off - disable workflow when trigger is OFF
+        if: steps.guard.outputs.trigger_on != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: |
+          echo "Trigger OFF hai - cron band karne ke liye workflow khud ko disable kar raha hai"
+          curl -s -X PUT \
+            -H "Authorization: Bearer $GH_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/workflows/main.yml/disable" || true
+          echo "Workflow disabled - ab koi scheduled run nahi aayega. Wapas ON karne ke liye setup website se reset karo (website trigger=1 ke saath workflow enable bhi kar degi)."
+
+      - name: Set up Python
+        if: steps.guard.outputs.trigger_on == 'true' && steps.guard.outputs.all_done != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install megatools
+        if: steps.guard.outputs.trigger_on == 'true' && steps.guard.outputs.all_done != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y megatools -qq
+
+      - name: Install mega.py
+        if: steps.guard.outputs.trigger_on == 'true' && steps.guard.outputs.all_done != 'true'
+        run: pip install async-mega.py --break-system-packages -q
+
+      - name: Install rclone
+        if: steps.guard.outputs.trigger_on == 'true' && steps.guard.outputs.all_done != 'true'
+        run: curl -s https://rclone.org/install.sh | sudo bash
+
+      - name: Debug rclone config
+        if: steps.guard.outputs.trigger_on == 'true' && steps.guard.outputs.all_done != 'true'
+        run: |
+          echo "=== rclone version ==="
+          rclone version
+          echo "=== rclone remotes ==="
+          rclone listremotes
+          echo "=== Testing gdrive access ==="
+          rclone lsd gdrive:MEGA_Transfer/ 2>&1 || echo "WARNING: gdrive remote not accessible - check RCLONE_CONF secret"
+
+      - name: Run transfer
+        if: steps.guard.outputs.trigger_on == 'true' && steps.guard.outputs.all_done != 'true'
+        env:
+          MEGA_LINKS: ${{ secrets.MEGA_LINKS }}
+          RCLONE_CONF: ${{ secrets.RCLONE_CONF }}
+        run: python mega_to_gdrive.py
+
+      - name: Upload artifact (completed list)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: completed-links
+          path: completed_links.json
+          retention-days: 90
+
+      - name: Install ffmpeg
+        if: steps.guard.outputs.trigger_on == 'true' && steps.guard.outputs.all_done != 'true'
+        run: sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+
+      - name: Process oversized videos
+        id: oversized
+        if: steps.guard.outputs.trigger_on == 'true' && steps.guard.outputs.all_done != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: python oversized_processor.py
+
+      - name: Upload chunks history
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chunks_history
+          path: chunks_history.json
+          retention-days: 90
+
+      - name: Upload chunk data
+        if: steps.oversized.outputs.chunk_artifact != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.oversized.outputs.chunk_artifact }}
+          path: ${{ steps.oversized.outputs.chunk_path }}
+          retention-days: 90
+
+      - name: Save state to repo (backup)
+        if: always()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add completed_links.json 2>/dev/null || true
+          [ -f chunks_history.json ] && git add chunks_history.json || true
+          [ -f .transfer-done ] && git add .transfer-done || true
+          [ -f trigger_status.json ] && git add trigger_status.json || true
+          if ! git diff --staged --quiet; then
+            git commit -m "update state [skip ci]"
+          fi
+          git pull --rebase origin main || true
+          git push || echo "git push failed (non-fatal)"
+
+
+      - name: Sync trigger status (auto-on by default)
+        if: always()
+        run: |
+          DONE=$(python - <<'PYEOF2'
+          import json, os
+          def is_done():
+              if os.path.exists('.transfer-done'):
+                  return True
+              try:
+                  d = json.load(open('completed_links.json'))
+              except Exception:
+                  return False
+              if not d.get('folders'):
+                  return False
+              for f in d.get('folders', {}).values():
+                  if f.get('status') != 'completed' or f.get('done', 0) < f.get('total', 0):
+                      return False
+              ov = d.get('oversized', [])
+              if isinstance(ov, dict):
+                  if ov.get('status') != 'completed':
+                      return False
+              elif ov:
+                  return False
+              try:
+                  ch = json.load(open('chunks_history.json'))
+              except Exception:
+                  return True
+              for v in ch.get('videos', []):
+                  if v.get('status') not in ('gdrive_uploaded', 'done'):
+                      return False
+              return True
+          print('true' if is_done() else 'false')
+          PYEOF2
+          )
+          if [ "$DONE" = "true" ]; then
+            echo "All transfers complete - staying ON (auto-on by default), trigger unchanged"
+          else
+            echo "Transfers not complete yet - trigger unchanged"
+          fi
+
+      - name: Auto-trigger next if files remain
+        if: (success() || failure()) && steps.guard.outputs.trigger_on == 'true' && steps.guard.outputs.all_done != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+          MEGA_LINKS: ${{ secrets.MEGA_LINKS }}
+        run: python auto_trigger.py
+
+  reset:
+    if: ${{ inputs.reset }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - name: Archive state and reset progress
+        run: |
+          python - <<'PYEOF'
+          import json, os, shutil, datetime
+          today = datetime.date.today().isoformat()
+          def archive_name(path):
+              stem = path[:-5] if path.endswith('.json') else path
+              base = f"{stem}_archive_{today}.json"
+              if not os.path.exists(base):
+                  return base
+              i = 2
+              while os.path.exists(f"{stem}_archive_{today}_{i}.json"):
+                  i += 1
+              return f"{stem}_archive_{today}_{i}.json"
+          fresh = {
+              'completed_links.json': {"folders": {}, "completed": [], "current_folder": None,
+                  "oversized": {"total": 0, "done": 0, "status": "completed", "items": []}},
+              'chunks_history.json': {"videos": []},
+          }
+          for path, empty in fresh.items():
+              if os.path.exists(path):
+                  dest = archive_name(path)
+                  shutil.copyfile(path, dest)
+                  print(f"archived {path} -> {dest}")
+              with open(path, 'w') as f:
+                  json.dump(empty, f, indent=2)
+              print(f"fresh state written: {path}")
+          if os.path.exists('.transfer-done'):
+              os.remove('.transfer-done')
+              print("removed .transfer-done marker")
+          t = {}
+          if os.path.exists('trigger_status.json'):
+              t = json.load(open('trigger_status.json'))
+          t['trigger'] = 1
+          with open('trigger_status.json', 'w') as f:
+              json.dump(t, f, indent=2)
+          print("trigger set to 1 (ON) - fresh transfers next run se shuru honge")
+          PYEOF
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if ! git diff --staged --quiet; then
+            git commit -m "Reset progress: state archived, fresh start [skip ci]"
+            git push
+            echo "Reset complete - archive safe hai, kuch delete nahi hua."
+          else
+            echo "Nothing changed."
+          fi
